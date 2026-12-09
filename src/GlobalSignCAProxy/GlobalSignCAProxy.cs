@@ -236,7 +236,36 @@ namespace Keyfactor.Extensions.AnyGateway.GlobalSign
 							SANs = sanList
 						};
 
-						return apiClient.Renew(renewRequest);
+						try
+						{
+							return apiClient.Renew(renewRequest);
+						}
+						catch (GlobalSignRenewalRejectedException rejected)
+						{
+							// -6102. The order may have been reissued since it was enrolled; GlobalSign then only
+							// allows renewing the latest (reissued) order. Look for it and retry once.
+							Logger.Warn($"Renewal of order {priorCert.CARequestID} was rejected by GlobalSign ({rejected.Message}). Checking whether it has been reissued.");
+							string reissuedOrderId = null;
+							try
+							{
+								reissuedOrderId = apiClient.FindLatestReissueOrderId(priorCert.CARequestID);
+							}
+							catch (Exception lookupEx)
+							{
+								Logger.Warn($"Unable to look up reissues of order {priorCert.CARequestID}: {lookupEx.Message}");
+							}
+
+							if (string.IsNullOrEmpty(reissuedOrderId))
+							{
+								Logger.Info($"No issued reissue found for order {priorCert.CARequestID}; returning the original renewal error.");
+								throw;
+							}
+
+							Logger.Info($"Order {priorCert.CARequestID} was reissued as order {reissuedOrderId}. Retrying the renewal against {reissuedOrderId}.");
+							renewRequest.RenewalTargetOrderId = reissuedOrderId;
+							// The first call disposed the client's services, so use a fresh client for the retry.
+							return new GlobalSignApiClient(Config).Renew(renewRequest);
+						}
 
 					case RequestUtilities.EnrollmentType.Reissue:
 						priorCert = certificateDataReader.GetCertificateRecord(CSS.Common.DataConversion.HexToBytes(priorSn));
